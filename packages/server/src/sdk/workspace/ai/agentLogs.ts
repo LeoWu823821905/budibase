@@ -17,6 +17,7 @@ import type {
   SessionLogIndexer,
   Table,
 } from "@budibase/types"
+import { constants as proConstants, licensing } from "@budibase/pro"
 import {
   constants,
   context,
@@ -25,6 +26,7 @@ import {
   SQS_DATASOURCE_INTERNAL,
 } from "@budibase/backend-core"
 import {
+  ConstantQuotaName,
   DocumentType,
   FieldType,
   Operation,
@@ -50,7 +52,24 @@ const liteLLMAuthorizationHeader = `Bearer ${env.LITELLM_MASTER_KEY}`
 const DEFAULT_SESSION_PAGE_SIZE = 75
 const MAX_SESSION_PAGE_SIZE = 100
 const DEFAULT_BOOKMARK_PAGE = 1
+const EXPIRED_LIMIT = 100
+const ONE_DAY_MILLIS = 1000 * 60 * 60 * 24
 const builder = new sql.Sql(SqlClient.SQL_LITE)
+
+export async function oldestLogDate() {
+  const license = await licensing.cache.getCachedLicense()
+  const retentionDays =
+    license.quotas?.constant?.[ConstantQuotaName.AGENT_LOG_RETENTION_DAYS]
+      ?.value || 0
+
+  if (retentionDays === proConstants.licenses.UNLIMITED) {
+    return constants.MIN_VALID_DATE.toISOString()
+  }
+
+  return new Date(
+    new Date().getTime() - ONE_DAY_MILLIS * retentionDays
+  ).toISOString()
+}
 
 function getExpectedEndUser(agentId: string): string {
   return `bb-agent:${agentId}`
@@ -192,6 +211,14 @@ function getDateBoundaryISO(value: string, mode: "start" | "end"): string {
     : constants.MAX_VALID_DATE.toISOString()
 }
 
+function clampStartDate(startDate: string, maxStartDate: string): string {
+  const normalizedStartDate = getDateBoundaryISO(startDate, "start")
+  if (normalizedStartDate < maxStartDate) {
+    return maxStartDate
+  }
+  return normalizedStartDate
+}
+
 function encodeKeyPart(value: string): string {
   return encodeURIComponent(value)
 }
@@ -252,6 +279,71 @@ async function querySql<T extends Document & Record<string, any>>(
 
   const rows = await context.getWorkspaceDB().sql<T>(query.sql, query.bindings)
   return builder.convertJsonStringColumns<T>(table, rows)
+}
+
+export async function getExpiredSessions(): Promise<AgentLogSessionIndexDoc[]> {
+  const expiredEnd = await oldestLogDate()
+  const sessionTable = agentLogSessionTable()
+
+  return await querySql<AgentLogSessionIndexDoc>(
+    {
+      operation: Operation.READ,
+      table: sessionTable,
+      tables: {},
+      paginate: {
+        page: DEFAULT_BOOKMARK_PAGE,
+        limit: EXPIRED_LIMIT,
+      },
+      filters: {
+        range: {
+          lastActivityAt: {
+            high: expiredEnd,
+          },
+        },
+      },
+      resource: {
+        fields: [],
+      },
+      sort: {
+        lastActivityAt: {
+          direction: SortOrder.ASCENDING,
+          type: SortType.STRING,
+        },
+      },
+    },
+    sessionTable
+  )
+}
+
+export async function clearOldHistory(): Promise<void> {
+  const db = context.getWorkspaceDB()
+
+  try {
+    const expiredSessions = await getExpiredSessions()
+    if (!expiredSessions.length) {
+      return
+    }
+
+    const docs = await db.getMultiple<AgentLogSessionIndexDoc>(
+      expiredSessions.map(session => session._id),
+      { allowMissing: true }
+    )
+    const toDelete = docs
+      .filter(doc => !!doc?._id && !!doc?._rev)
+      .map(doc => ({
+        _id: doc._id!,
+        _rev: doc._rev!,
+        _deleted: true,
+      }))
+
+    if (!toDelete.length) {
+      return
+    }
+
+    await db.bulkDocs(toDelete)
+  } catch (error) {
+    console.log("Failed to cleanup agent log history", error)
+  }
 }
 
 function buildSessionFilters(
@@ -607,6 +699,7 @@ export async function addSessionLog(
   }
 
   await upsertSessionIndexDoc(db, snapshot)
+  await clearOldHistory()
 }
 
 export function createSessionLogIndexer({
@@ -658,9 +751,13 @@ export async function fetchSessions(
   statusFilter?: string,
   triggerFilter?: string
 ): Promise<FetchAgentLogsResponse> {
+  await clearOldHistory()
+
   const page = parseBookmarkPage(bookmark)
   const pageSize = normalizeSessionLimit(limit)
   const sessionTable = agentLogSessionTable()
+  const maxStartDate = await oldestLogDate()
+  const clampedStartDate = clampStartDate(startDate, maxStartDate)
 
   const rows = await querySql<AgentLogSessionIndexDoc>(
     {
@@ -673,7 +770,7 @@ export async function fetchSessions(
       },
       filters: buildSessionFilters(
         agentId,
-        startDate,
+        clampedStartDate,
         endDate,
         statusFilter,
         triggerFilter
